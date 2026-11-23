@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "symbol_dac"
+version = "0.1.0"
+description = "ZCU111 overlay that plays symbol streams from the PL DDR4 on the RF DACs"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[tool.setuptools]
+packages = ["symbol_dac"]
+
+[tool.setuptools.package-data]
+symbol_dac = ["clocks/*.txt", "bitstream/*.bit", "bitstream/*.hwh"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

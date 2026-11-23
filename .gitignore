@@ -1,0 +1,12 @@
+# Vivado
+build/
+.Xil/
+*.jou
+*.log
+*.str
+vivado_pid*.zip
+
+# Python
+__pycache__/
+*.egg-info/
+.pytest_cache/

@@ -1,0 +1,237 @@
+"""
+Driver of the symbol player: what each channel plays for each symbol, symbol streams in the PL DDR4, start, switch
+from one stream to the next without a gap, and stop.
+
+A stream is a sequence of 8-bit symbols, one per slot of `period` DAC samples. Each channel maps a symbol to a DAC
+level through its table, holds that level over the first `width` samples of the slot and its idle level over the
+rest, delayed by `delay` samples. Symbols 0 to 254 are free; 255 pads a stream to a whole DDR4 word and plays the
+idle level on every channel.
+"""
+import time
+from dataclasses import dataclass
+from math import gcd
+
+import numpy as np
+
+NUM_CHANNELS = 8
+LANES = 16                  # DAC samples per fabric clock
+MIN_PERIOD = 4
+MAX_PERIOD = 65535
+MAX_DELAY = 16 * 255 - 1    # samples
+PAD_SYMBOL = 255
+WORD_BYTES = 64             # a stream is a whole number of DDR4 words
+ALIGN = 4096                # a stream starts on a 4 KB boundary
+DDR_BASE = 0x5_0000_0000    # PL DDR4 seen from the PS (block design)
+DDR_BYTES = 4 << 30
+
+PLAYER_ID = 0x53594D50
+READER_ID = 0x53594D52
+
+# Player registers
+P_ID, P_CTRL, P_STATUS, P_PERIOD, P_ENABLE, P_SLOTS_LO, P_SLOTS_HI = 0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18
+P_CHANNEL, P_CHANNEL_STRIDE = 0x100, 0x10      # + WIDTH 0x0, IDLE 0x4, DELAY 0x8
+P_TABLE, P_TABLE_STRIDE = 0x2000, 0x400
+PLAYING, DONE, UNDERFLOW = 1, 2, 4
+
+# Reader registers
+R_ID, R_CTRL, R_STATUS, R_ADDRESS, R_LENGTH, R_MODE, R_QUEUE, R_SWITCH_LO, R_SWITCH_HI = (
+    0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20)
+BUSY, READ_ERROR, PENDING = 1, 4, 8
+
+
+@dataclass
+class Channel:
+    """
+    What one channel plays.
+
+    Attributes:
+        levels (list[int]): DAC level (int16) of symbols 0, 1, ...; at most 255 of them, the symbols left out play idle.
+        width (int): samples at the start of each slot that take the level of the symbol; the period holds it over
+            the whole slot.
+        idle (int): DAC level between pulses, when nothing plays and for the padding symbol.
+        delay (int): delay of the channel, in samples, up to MAX_DELAY.
+    """
+    levels: list
+    width: int
+    idle: int = 0
+    delay: int = 0
+
+
+@dataclass
+class Region:
+    """A stream written in the DDR4: its offset and length in bytes, and whether it plays in a loop."""
+    address: int
+    length: int
+    loop: bool
+
+
+def stream_bytes(symbols, loop: bool) -> np.ndarray:
+    """
+    The bytes to write for a stream: repeated to a whole number of DDR4 words if it loops, padded with PAD_SYMBOL if
+    not.
+
+    Raises:
+        ValueError: if the stream is empty or a symbol is outside 0 to 254.
+    """
+    symbols = np.asarray(symbols)
+    if symbols.size == 0:
+        raise ValueError("Empty stream.")
+    if symbols.min() < 0 or symbols.max() >= PAD_SYMBOL:
+        raise ValueError(f"Symbols must be in 0 to {PAD_SYMBOL - 1}, {PAD_SYMBOL} pads the streams.")
+    symbols = symbols.astype(np.uint8, copy=False).ravel()
+    if loop:
+        return np.tile(symbols, WORD_BYTES // gcd(symbols.size, WORD_BYTES))
+    pad = -symbols.size % WORD_BYTES
+    return np.concatenate([symbols, np.full(pad, PAD_SYMBOL, dtype=np.uint8)]) if pad else symbols
+
+
+class SymbolDac:
+    """
+    The player and the reader of the overlay, and the DDR4 that holds the streams.
+
+    Args:
+        player, reader: register access (read(offset), write(offset, value)) to the symbol player and reader.
+        ddr: the DDR4 window, an MMIO whose `array` covers DDR_BYTES.
+    """
+
+    def __init__(self, player, reader, ddr):
+        self.player = player
+        self.reader = reader
+        self.ddr = ddr
+        if player.read(P_ID) != PLAYER_ID or reader.read(R_ID) != READER_ID:
+            raise RuntimeError("The overlay has no symbol player and reader.")
+
+    def configure(self, period: int, channels: dict) -> None:
+        """
+        Set the period of the slots and what each channel plays; the channels left out are disabled (DAC at 0).
+        Stops the stream first.
+
+        Args:
+            period (int): DAC samples per slot, MIN_PERIOD to MAX_PERIOD (6 for 1 GHz at 6 GS/s).
+            channels (dict[int, Channel]): the enabled channels.
+        """
+        if not MIN_PERIOD <= period <= MAX_PERIOD:
+            raise ValueError(f"The period must be {MIN_PERIOD} to {MAX_PERIOD} samples, not {period}.")
+        for index, channel in channels.items():
+            if not 0 <= index < NUM_CHANNELS:
+                raise ValueError(f"No channel {index}.")
+            if not 0 <= channel.width <= period:
+                raise ValueError(f"Channel {index}: width {channel.width} outside 0 to the period, {period}.")
+            if not 0 <= channel.delay <= MAX_DELAY:
+                raise ValueError(f"Channel {index}: delay {channel.delay} outside 0 to {MAX_DELAY} samples.")
+            if len(channel.levels) > PAD_SYMBOL:
+                raise ValueError(f"Channel {index}: {len(channel.levels)} levels, at most {PAD_SYMBOL}.")
+
+        self.stop()
+        self.player.write(P_PERIOD, period)
+        enable = 0
+        for index, channel in channels.items():
+            base = P_CHANNEL + P_CHANNEL_STRIDE * index
+            self.player.write(base + 0x0, channel.width)
+            self.player.write(base + 0x4, channel.idle & 0xFFFF)
+            self.player.write(base + 0x8, channel.delay)
+            table = np.full(256, channel.idle, dtype=np.int16)
+            table[:len(channel.levels)] = channel.levels
+            for symbol, level in enumerate(table):
+                self.player.write(P_TABLE + P_TABLE_STRIDE * index + 4 * symbol, int(level) & 0xFFFF)
+            enable |= 1 << index
+        self.player.write(P_ENABLE, enable)
+
+    def write(self, symbols, address: int = 0, loop: bool = False) -> Region:
+        """
+        Write a stream into the DDR4, also while another stream plays, as long as they do not overlap.
+
+        Args:
+            symbols: the symbols, one per slot, in 0 to 254.
+            address (int): offset in the DDR4, in bytes, a multiple of ALIGN.
+            loop (bool): the stream will play in a loop (it is repeated to a whole number of DDR4 words).
+
+        Returns:
+            Region: where the stream is, for play() and switch().
+        """
+        data = stream_bytes(symbols, loop)
+        if address % ALIGN or address < 0 or address + data.size > DDR_BYTES:
+            raise ValueError(f"The stream ({data.size} bytes) must start on a multiple of {ALIGN} bytes and fit in "
+                             f"the {DDR_BYTES >> 30} GB of the DDR4, not at {address:#x}.")
+        words = self.ddr.array
+        words[address // 4:(address + data.size) // 4] = data.view(np.uint32)
+        return Region(address, data.size, loop)
+
+    def play(self, region: Region) -> None:
+        """Play a stream from its start: the reader fills its FIFO, then the player starts at slot 0."""
+        self.stop()
+        self._queue(region)
+        self.reader.write(R_CTRL, 1)
+        time.sleep(1e-3)
+        self.player.write(P_CTRL, 1)
+
+    def switch(self, region: Region, timeout: float = 10.0) -> int:
+        """
+        Make a stream follow the one playing without a gap: at the end of its current iteration if it loops, after
+        its last symbol if not. The slots keep their timing across the switch.
+
+        Returns:
+            int: the slot, counted from the start of play(), where the new stream starts.
+
+        Raises:
+            RuntimeError: if nothing plays, or the stream playing ends before the switch.
+            TimeoutError: if the switch has not happened within timeout seconds.
+        """
+        if not self.reader.read(R_STATUS) & BUSY:
+            raise RuntimeError("Nothing plays: start with play().")
+        self._queue(region)
+        deadline = time.monotonic() + timeout
+        while self.reader.read(R_STATUS) & PENDING:
+            if self.player.read(P_STATUS) & (DONE | UNDERFLOW):
+                raise RuntimeError("The stream ended before the switch.")
+            if time.monotonic() > deadline:
+                raise TimeoutError("The switch has not happened.")
+            time.sleep(1e-4)
+        return self.reader.read(R_SWITCH_LO) | (self.reader.read(R_SWITCH_HI) << 32)
+
+    def stop(self, timeout: float = 1.0) -> None:
+        """Stop the stream: the channels play their idle level."""
+        self.player.write(P_CTRL, 0)
+        self.reader.write(R_CTRL, 0)
+        deadline = time.monotonic() + timeout
+        while self.reader.read(R_STATUS) & BUSY:
+            if time.monotonic() > deadline:
+                raise TimeoutError("The reader does not stop.")
+            time.sleep(1e-4)
+
+    def wait(self, timeout: float) -> None:
+        """
+        Wait for a stream played once to end.
+
+        Raises:
+            TimeoutError: if it has not ended within timeout seconds.
+            RuntimeError: if the player ran out of symbols or the reader got a read error.
+        """
+        deadline = time.monotonic() + timeout
+        while not self.player.read(P_STATUS) & (DONE | UNDERFLOW):
+            if time.monotonic() > deadline:
+                raise TimeoutError("The stream has not ended.")
+            time.sleep(1e-3)
+        status = self.status()
+        if status["underflow"] or status["read_error"]:
+            raise RuntimeError(f"The stream did not play correctly: {status}.")
+
+    def status(self) -> dict:
+        """State of the player and the reader, and the number of slots played since the start."""
+        player = self.player.read(P_STATUS)
+        reader = self.reader.read(R_STATUS)
+        return {
+            "playing":    bool(player & PLAYING),
+            "done":       bool(player & DONE),
+            "underflow":  bool(player & UNDERFLOW),
+            "slots":      self.player.read(P_SLOTS_LO) | (self.player.read(P_SLOTS_HI) << 32),
+            "reading":    bool(reader & BUSY),
+            "read_error": bool(reader & READ_ERROR),
+            "pending":    bool(reader & PENDING),
+        }
+
+    def _queue(self, region: Region) -> None:
+        self.reader.write(R_ADDRESS, region.address)
+        self.reader.write(R_LENGTH, region.length)
+        self.reader.write(R_MODE, int(region.loop))
+        self.reader.write(R_QUEUE, 1)
