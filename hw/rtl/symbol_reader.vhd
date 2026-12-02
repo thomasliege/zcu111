@@ -3,12 +3,16 @@
 -- it plays follows it without a gap, at the end of its current iteration if it loops. TLAST marks the last word of
 -- a region played once that nothing follows. Bursts of 64 words of 64 bytes, at most MAX_BURSTS in flight. Between
 -- runs it holds the stream (register slice, width converter, FIFO) in reset. Register map in README.md.
+-- The DDR4 sits at DDR_WINDOW * 4 GB in the address map, as for the PS; ADDRESS is an offset in it.
 
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity symbol_reader is
+    generic (
+        DDR_WINDOW : integer := 5   -- bits 39 to 32 of the address of the DDR4 (0x5_0000_0000)
+    );
     port (
         aclk           : in  std_logic;
         aresetn        : in  std_logic;
@@ -31,7 +35,7 @@ entity symbol_reader is
         s_axi_rvalid   : out std_logic;
         s_axi_rready   : in  std_logic;
 
-        m_axi_araddr   : out std_logic_vector(31 downto 0);
+        m_axi_araddr   : out std_logic_vector(39 downto 0);
         m_axi_arlen    : out std_logic_vector(7 downto 0);
         m_axi_arsize   : out std_logic_vector(2 downto 0);
         m_axi_arburst  : out std_logic_vector(1 downto 0);
@@ -52,18 +56,19 @@ entity symbol_reader is
 
         stream_aresetn : out std_logic
     );
+end entity;
 
+architecture rtl of symbol_reader is
     attribute X_INTERFACE_INFO : string;
     attribute X_INTERFACE_PARAMETER : string;
     attribute X_INTERFACE_INFO of aclk : signal is "xilinx.com:signal:clock:1.0 aclk CLK";
-    attribute X_INTERFACE_PARAMETER of aclk : signal is "ASSOCIATED_BUSIF s_axi:m_axi:m_axis, ASSOCIATED_RESET aresetn";
+    attribute X_INTERFACE_PARAMETER of aclk : signal is
+        "ASSOCIATED_BUSIF s_axi:m_axi:m_axis, ASSOCIATED_RESET aresetn:stream_aresetn";
     attribute X_INTERFACE_INFO of aresetn : signal is "xilinx.com:signal:reset:1.0 aresetn RST";
     attribute X_INTERFACE_PARAMETER of aresetn : signal is "POLARITY ACTIVE_LOW";
     attribute X_INTERFACE_INFO of stream_aresetn : signal is "xilinx.com:signal:reset:1.0 stream_aresetn RST";
     attribute X_INTERFACE_PARAMETER of stream_aresetn : signal is "POLARITY ACTIVE_LOW";
-end entity;
 
-architecture rtl of symbol_reader is
     constant ID         : std_logic_vector(31 downto 0) := x"53594D52";  -- "SYMR"
     constant MAX_BURSTS : integer := 4;
     constant BURST      : integer := 64;   -- words of 64 bytes: 4096 bytes, never across a 4 KB boundary
@@ -119,7 +124,7 @@ begin
     streaming <= '1' when state = RUNNING else '0';
     r_hs      <= m_axi_rvalid and (m_axis_tready or not streaming);
 
-    m_axi_araddr   <= std_logic_vector(araddr);
+    m_axi_araddr   <= std_logic_vector(to_unsigned(DDR_WINDOW, 8)) & std_logic_vector(araddr);
     m_axi_arlen    <= std_logic_vector(arlen);
     m_axi_arsize   <= "110";
     m_axi_arburst  <= "01";

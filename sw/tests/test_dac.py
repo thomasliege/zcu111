@@ -36,10 +36,18 @@ def test_wrong_overlay():
 
 
 def test_stream_padded_once():
-    data = stream_bytes(np.arange(100), loop=False)
-    assert data.size == 128
-    assert np.array_equal(data[:100], np.arange(100))
-    assert np.all(data[100:] == PAD_SYMBOL)
+    dac = make_dac()
+    region = dac.write(np.arange(100, dtype=np.uint8), address=4096)
+    written = dac.ddr.array.view(np.uint8)[4096:4096 + 192]
+    assert region.length == 128
+    assert np.array_equal(written[:100], np.arange(100))
+    assert np.all(written[100:128] == PAD_SYMBOL)
+    assert np.all(written[128:] == 0)
+
+
+def test_stream_whole_words_not_copied():
+    symbols = np.arange(128, dtype=np.uint8) % 7
+    assert np.shares_memory(stream_bytes(symbols, loop=False), symbols)
 
 
 def test_stream_repeated_in_loop():
@@ -49,10 +57,11 @@ def test_stream_repeated_in_loop():
     assert np.array_equal(data, np.tile(symbols, data.size // symbols.size))
 
 
-@pytest.mark.parametrize("symbols", [[], [0, 255], [-1, 3]])
+@pytest.mark.parametrize("symbols", [np.array([], dtype=int), np.array([0, 255]), np.array([-1, 3]),
+                                     np.array([3, 255], dtype=np.uint8)])
 def test_stream_invalid(symbols):
     with pytest.raises(ValueError):
-        stream_bytes(np.array(symbols, dtype=int), loop=False)
+        stream_bytes(symbols, loop=False)
 
 
 def test_configure():
@@ -69,6 +78,23 @@ def test_configure():
     assert table[:3] == [100, 200, 300]
     assert all(level == 0xFFFF for level in table[3:])
     assert player[P_TABLE + 4] == 8000
+
+
+def test_update_while_playing():
+    dac = make_dac()
+    dac.player.values[P_PERIOD] = 6
+    dac.player.writes.clear()
+    dac.update({2: Channel(levels=[5], width=6, idle=-1, delay=3)})
+    assert (P_CTRL, 0) not in dac.player.writes
+    assert dac.player.values[P_CHANNEL + 0x28] == 3 and dac.player.values[P_TABLE + 2 * P_TABLE_STRIDE] == 5
+    with pytest.raises(ValueError):
+        dac.update({2: Channel(levels=[5], width=7)})
+
+
+def test_enable():
+    dac = make_dac()
+    dac.enable([0, 3, 3])
+    assert dac.player.values[P_ENABLE] == 0b1001
 
 
 @pytest.mark.parametrize("period, channel", [

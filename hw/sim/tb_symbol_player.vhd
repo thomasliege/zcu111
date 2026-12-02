@@ -172,16 +172,16 @@ begin
         read_reg(16#0000#, value);
         assert value = x"53594D50" report "wrong ID register" severity failure;
 
-        for t in CASES'range loop
-            p     := CASES(t).period;
-            count := CASES(t).count;
+        for tc in CASES'range loop
+            p     := CASES(tc).period;
+            count := CASES(tc).count;
             write_reg(16#000C#, p);
             write_reg(16#0010#, 2 ** N_CHECKED - 1);
             for c in 0 to N_CHECKED loop
                 if c < N_CHECKED then
-                    write_reg(16#0100# + 16 * c, CASES(t).widths(c));
+                    write_reg(16#0100# + 16 * c, CASES(tc).widths(c));
                     write_reg(16#0104# + 16 * c, idle(c));
-                    write_reg(16#0108# + 16 * c, CASES(t).delays(c));
+                    write_reg(16#0108# + 16 * c, CASES(tc).delays(c));
                 end if;
                 for s in 0 to 255 loop
                     write_reg(16#2000# + 16#400# * c + 4 * s, level(c, s));
@@ -207,11 +207,11 @@ begin
             end loop;
 
             read_reg(16#0008#, value);
-            assert value(1) = '1' report "case " & integer'image(t) & ": not done" severity failure;
-            assert value(2) = '0' report "case " & integer'image(t) & ": underflow" severity failure;
+            assert value(1) = '1' report "case " & integer'image(tc) & ": not done" severity failure;
+            assert value(2) = '0' report "case " & integer'image(tc) & ": underflow" severity failure;
             read_reg(16#0014#, value);
             assert to_integer(unsigned(value)) = count
-                report "case " & integer'image(t) & ": " & integer'image(to_integer(unsigned(value))) &
+                report "case " & integer'image(tc) & ": " & integer'image(to_integer(unsigned(value))) &
                        " slots played" severity failure;
             write_reg(16#0004#, 0);
             stream_go <= '0';
@@ -222,20 +222,20 @@ begin
                     n0 := n;
                 end if;
             end loop;
-            assert n0 >= 0 report "case " & integer'image(t) & ": channel 0 never plays" severity failure;
+            assert n0 >= 0 report "case " & integer'image(tc) & ": channel 0 never plays" severity failure;
 
             for c in 0 to N_CHECKED - 1 loop
                 for n in 0 to 16 * cycles - 1 loop
-                    m := n - n0 - CASES(t).delays(c);
+                    m := n - n0 - CASES(tc).delays(c);
                     expected := idle(c);
                     if m >= 0 and m < count * p then
-                        if m mod p < CASES(t).widths(c) then
+                        if m mod p < CASES(tc).widths(c) then
                             expected := level(c, symbols(m / p));
                         end if;
                     end if;
                     if captured(c)(n) /= expected then
                         if errors < 10 then
-                            report "case " & integer'image(t) & ", channel " & integer'image(c) & ", sample " &
+                            report "case " & integer'image(tc) & ", channel " & integer'image(c) & ", sample " &
                                    integer'image(n - n0) & ": " & integer'image(captured(c)(n)) & " instead of " &
                                    integer'image(expected) severity error;
                         end if;

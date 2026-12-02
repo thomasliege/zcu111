@@ -1,5 +1,6 @@
 # Builds the bitstream (creating the project first if needed), checks timing, and copies symbol_dac.bit and
-# symbol_dac.hwh into the Python package, sw/symbol_dac/bitstream.
+# symbol_dac.hwh into the Python package, sw/symbol_dac/bitstream. Synthesis runs again only if a source changed (the
+# player and the reader are refreshed from their VHDL first: Vivado does not notice the change of a module reference).
 #   vivado -mode batch -source hw/scripts/build.tcl
 
 set root [file normalize [file join [file dirname [info script]] .. ..]]
@@ -8,11 +9,14 @@ set xpr [file join $root build $name $name.xpr]
 
 if {[file exists $xpr]} {
     open_project $xpr
+    open_bd_design [get_files $name.bd]
+    update_module_reference [get_ips ${name}_player_0 ${name}_reader_0]
+    save_bd_design
 } else {
     source [file join $root hw scripts create_project.tcl]
 }
 
-reset_run synth_1
+reset_run impl_1
 launch_runs impl_1 -to_step write_bitstream -jobs 8
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} {

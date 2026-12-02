@@ -70,7 +70,10 @@ set_property -dict [list \
     CONFIG.C0.BANK_GROUP_WIDTH {1} \
     CONFIG.C0.DDR4_AxiAddressWidth {32} \
 ] $ddr4
-make_bd_intf_pins_external [get_bd_intf_pins ddr4/C0_DDR4] [get_bd_intf_pins ddr4/C0_SYS_CLK]
+make_bd_intf_pins_external [get_bd_intf_pins ddr4/C0_DDR4]
+set sys_clk_ddr4 [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 sys_clk_ddr4]
+set_property CONFIG.FREQ_HZ {300000000} $sys_clk_ddr4
+connect_bd_intf_net $sys_clk_ddr4 [get_bd_intf_pins ddr4/C0_SYS_CLK]
 
 # Clock control: channel 1 holds the reset of clk_dac (set at power-up), channel 2 reads its lock and the
 # calibration of the DDR4
@@ -191,11 +194,11 @@ connect_bd_net [get_bd_pins rst_dac/peripheral_aresetn] [get_bd_pins player/ares
 connect_bd_net [get_bd_pins rst_ddr/interconnect_aresetn] [get_bd_pins mem_interconnect/aresetn]
 connect_bd_net [get_bd_pins rst_ddr/peripheral_aresetn] [get_bd_pins reader/aresetn]
 
-# Addresses: the DDR4 at 0x5_0000_0000 for the PS (HPM1_FPD window) and at 0 for the reader; registers anywhere in
-# the HPM0_LPD window (the driver finds them by name)
+# Addresses: the DDR4 at 0x5_0000_0000 (HPM1_FPD window) for the PS and the reader alike (DDR_WINDOW of the reader);
+# registers anywhere in the HPM0_LPD window (the driver finds them by name)
 set ddr4_block [get_bd_addr_segs ddr4/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK]
 assign_bd_address -offset 0x000500000000 -range 4G -target_address_space [get_bd_addr_spaces ps/Data] $ddr4_block
-assign_bd_address -offset 0x00000000 -range 4G -target_address_space [get_bd_addr_spaces reader/m_axi] $ddr4_block
+assign_bd_address -offset 0x000500000000 -range 4G -target_address_space [get_bd_addr_spaces reader/m_axi] $ddr4_block
 assign_bd_address
 
 validate_bd_design

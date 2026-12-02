@@ -1,6 +1,7 @@
 """
 The symbol_dac overlay on the ZCU111: loads the bitstream and brings the board up for the symbol player, in order:
-the LMK04208 and LMX2594 clocks, the DAC tiles at 6 GS/s, the 375 MHz fabric clock, the calibration of the PL DDR4.
+the LMK04208 and LMX2594 clocks, the DAC tiles at 6 GS/s with the 375 MHz fabric clock, the calibration of the PL
+DDR4.
 """
 import os
 import time
@@ -48,15 +49,23 @@ class SymbolDacOverlay(Overlay):
     def __init__(self, bitfile_name: str = BITSTREAM, timeout: float = 5.0, **kwargs):
         super().__init__(bitfile_name, **kwargs)
 
-        program_clocks()
-        for index, tile in enumerate(self.rfdc.dac_tiles):
-            if self.rfdc.IPStatus["DACTileStatus"][index]["IsEnabled"]:
-                tile.DynamicPLLConfig(1, DAC_REFCLK_MHZ, DAC_RATE_MHZ)
-
-        self.clock_ctrl.channel1.write(1, 1)
-        time.sleep(1e-3)
+        # A DAC tile only finishes starting once the reset of its sample stream is released, which follows the lock of
+        # the 375 MHz clock, made from the output clock of tile 229: release that clock, start tile 229 first, and
+        # reset the clock if it did not lock by itself on the output clock that has just appeared
         self.clock_ctrl.channel1.write(0, 1)
+        program_clocks()
+        try:
+            self.rfdc.dac_tiles[1].DynamicPLLConfig(1, DAC_REFCLK_MHZ, DAC_RATE_MHZ)
+        except RuntimeError:
+            self.clock_ctrl.channel1.write(1, 1)
+            time.sleep(1e-3)
+            self.clock_ctrl.channel1.write(0, 1)
         self._wait_for(CLOCK_LOCKED, "The 375 MHz DAC clock does not lock.", timeout)
+        self.rfdc.dac_tiles[0].DynamicPLLConfig(1, DAC_REFCLK_MHZ, DAC_RATE_MHZ)
+        for index in (0, 1):
+            state = self.rfdc.IPStatus["DACTileStatus"][index].get("TileState")
+            if state != 15:
+                raise RuntimeError(f"DAC tile {228 + index} has not finished starting (state {state}).")
         self._wait_for(DDR_CALIBRATED, "The PL DDR4 is not calibrated.", timeout)
 
         self.dac = SymbolDac(self.player, self.reader, MMIO(DDR_BASE, DDR_BYTES))

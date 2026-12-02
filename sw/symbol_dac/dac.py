@@ -67,8 +67,8 @@ class Region:
 
 def stream_bytes(symbols, loop: bool) -> np.ndarray:
     """
-    The bytes to write for a stream: repeated to a whole number of DDR4 words if it loops, padded with PAD_SYMBOL if
-    not.
+    The symbols of a stream as contiguous bytes, repeated to a whole number of DDR4 words if it loops. A stream of
+    uint8 is checked in one pass and not copied; write() pads a stream played once with PAD_SYMBOL.
 
     Raises:
         ValueError: if the stream is empty or a symbol is outside 0 to 254.
@@ -76,13 +76,28 @@ def stream_bytes(symbols, loop: bool) -> np.ndarray:
     symbols = np.asarray(symbols)
     if symbols.size == 0:
         raise ValueError("Empty stream.")
-    if symbols.min() < 0 or symbols.max() >= PAD_SYMBOL:
+    if (symbols.dtype != np.uint8 and symbols.min() < 0) or symbols.max() >= PAD_SYMBOL:
         raise ValueError(f"Symbols must be in 0 to {PAD_SYMBOL - 1}, {PAD_SYMBOL} pads the streams.")
-    symbols = symbols.astype(np.uint8, copy=False).ravel()
+    symbols = np.ascontiguousarray(symbols, dtype=np.uint8).ravel()
     if loop:
         return np.tile(symbols, WORD_BYTES // gcd(symbols.size, WORD_BYTES))
-    pad = -symbols.size % WORD_BYTES
-    return np.concatenate([symbols, np.full(pad, PAD_SYMBOL, dtype=np.uint8)]) if pad else symbols
+    return symbols
+
+
+def _check_channels(channels: dict, period: int) -> None:
+    """
+    Raises:
+        ValueError: if a channel does not exist, or its width, delay or number of levels is out of range.
+    """
+    for index, channel in channels.items():
+        if not 0 <= index < NUM_CHANNELS:
+            raise ValueError(f"No channel {index}.")
+        if not 0 <= channel.width <= period:
+            raise ValueError(f"Channel {index}: width {channel.width} outside 0 to the period, {period}.")
+        if not 0 <= channel.delay <= MAX_DELAY:
+            raise ValueError(f"Channel {index}: delay {channel.delay} outside 0 to {MAX_DELAY} samples.")
+        if len(channel.levels) > PAD_SYMBOL:
+            raise ValueError(f"Channel {index}: {len(channel.levels)} levels, at most {PAD_SYMBOL}.")
 
 
 class SymbolDac:
@@ -109,22 +124,42 @@ class SymbolDac:
         Args:
             period (int): DAC samples per slot, MIN_PERIOD to MAX_PERIOD (6 for 1 GHz at 6 GS/s).
             channels (dict[int, Channel]): the enabled channels.
+
+        Raises:
+            ValueError: if the period or a channel is out of range.
         """
         if not MIN_PERIOD <= period <= MAX_PERIOD:
             raise ValueError(f"The period must be {MIN_PERIOD} to {MAX_PERIOD} samples, not {period}.")
-        for index, channel in channels.items():
-            if not 0 <= index < NUM_CHANNELS:
-                raise ValueError(f"No channel {index}.")
-            if not 0 <= channel.width <= period:
-                raise ValueError(f"Channel {index}: width {channel.width} outside 0 to the period, {period}.")
-            if not 0 <= channel.delay <= MAX_DELAY:
-                raise ValueError(f"Channel {index}: delay {channel.delay} outside 0 to {MAX_DELAY} samples.")
-            if len(channel.levels) > PAD_SYMBOL:
-                raise ValueError(f"Channel {index}: {len(channel.levels)} levels, at most {PAD_SYMBOL}.")
-
+        _check_channels(channels, period)
         self.stop()
         self.player.write(P_PERIOD, period)
-        enable = 0
+        self._write_channels(channels)
+        self.enable(channels)
+
+    def update(self, channels: dict) -> None:
+        """
+        Change what channels play while the stream plays, at the same period: their tables, widths, idle levels and
+        delays. Entries of a table that do not change keep playing as they were.
+
+        Args:
+            channels (dict[int, Channel]): the channels to change.
+
+        Raises:
+            ValueError: if a channel is out of range.
+        """
+        _check_channels(channels, self.player.read(P_PERIOD))
+        self._write_channels(channels)
+
+    def enable(self, channels) -> None:
+        """
+        Enable the given channels and disable the others (DAC at 0), without touching the stream.
+
+        Args:
+            channels: the indices of the channels to enable.
+        """
+        self.player.write(P_ENABLE, sum(1 << index for index in set(channels)))
+
+    def _write_channels(self, channels: dict) -> None:
         for index, channel in channels.items():
             base = P_CHANNEL + P_CHANNEL_STRIDE * index
             self.player.write(base + 0x0, channel.width)
@@ -134,8 +169,6 @@ class SymbolDac:
             table[:len(channel.levels)] = channel.levels
             for symbol, level in enumerate(table):
                 self.player.write(P_TABLE + P_TABLE_STRIDE * index + 4 * symbol, int(level) & 0xFFFF)
-            enable |= 1 << index
-        self.player.write(P_ENABLE, enable)
 
     def write(self, symbols, address: int = 0, loop: bool = False) -> Region:
         """
@@ -150,12 +183,19 @@ class SymbolDac:
             Region: where the stream is, for play() and switch().
         """
         data = stream_bytes(symbols, loop)
-        if address % ALIGN or address < 0 or address + data.size > DDR_BYTES:
-            raise ValueError(f"The stream ({data.size} bytes) must start on a multiple of {ALIGN} bytes and fit in "
+        length = -(-data.size // WORD_BYTES) * WORD_BYTES
+        if address % ALIGN or address < 0 or address + length > DDR_BYTES:
+            raise ValueError(f"The stream ({length} bytes) must start on a multiple of {ALIGN} bytes and fit in "
                              f"the {DDR_BYTES >> 30} GB of the DDR4, not at {address:#x}.")
+        # Whole DDR4 words straight from the symbols, then the last one through a small buffer with the padding
         words = self.ddr.array
-        words[address // 4:(address + data.size) // 4] = data.view(np.uint32)
-        return Region(address, data.size, loop)
+        body = data.size - data.size % WORD_BYTES
+        words[address // 4:(address + body) // 4] = data[:body].view(np.uint32)
+        if body < length:
+            last = np.full(WORD_BYTES, PAD_SYMBOL, dtype=np.uint8)
+            last[:data.size - body] = data[body:]
+            words[(address + body) // 4:(address + length) // 4] = last.view(np.uint32)
+        return Region(address, length, loop)
 
     def play(self, region: Region) -> None:
         """Play a stream from its start: the reader fills its FIFO, then the player starts at slot 0."""

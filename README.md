@@ -137,12 +137,9 @@ The design keeps every feedback loop to one adder or one small comparison betwee
 
 ## Status
 
-Written, not yet simulated or built. The first steps are `simulate.tcl`, then `build.tcl`, then the smoke test with
-a scope. Points to check on the first build:
-
-- the board interface names of the DDR4 (`ddr4_sdram_075`, `default_sysclk1_300mhz`, from QICK on board file 1.4)
-  in the ZCU111 board file of Vivado 2022.2;
-- the speed of `write()`: it goes through the PS mapping of the DDR4, probably a few hundred MB/s.
+Both testbenches pass in the Vivado 2022.2 simulator, and the bitstream builds with timing met (97 ps of margin in
+the 375 MHz DAC domain). Not yet tested on a board: the next step is the smoke test with a scope. Still to
+measure: the speed of `write()`: it goes through the PS mapping of the DDR4, probably a few hundred MB/s.
 
 ## Origin
 

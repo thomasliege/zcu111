@@ -1,7 +1,7 @@
 -- Streams regions out of a memory model whose words hold their own address, with random delays on both sides: one
 -- region once; a region in a loop, then a switch to a region played once; a loop stopped in the middle. Checks the
--- order of the words, the switch at the end of an iteration and its position, TLAST, the status, the 4 KB rule of
--- the bursts, and the reset of the stream after a stop.
+-- order of the words, the switch at the end of an iteration and its position, TLAST, the status, the DDR4 window
+-- and the 4 KB rule of the bursts, and the reset of the stream after a stop.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -33,7 +33,7 @@ architecture sim of tb_symbol_reader is
     signal rdata_l   : std_logic_vector(31 downto 0);
     signal rvalid_l  : std_logic;
 
-    signal araddr    : std_logic_vector(31 downto 0);
+    signal araddr    : std_logic_vector(39 downto 0);
     signal arlen     : std_logic_vector(7 downto 0);
     signal arvalid   : std_logic;
     signal arready   : std_logic := '0';
@@ -87,7 +87,8 @@ begin
     begin
         if rising_edge(clk) then
             if arvalid = '1' and arready = '1' then
-                a := unsigned(araddr);
+                assert araddr(39 downto 32) = x"05" report "burst outside the DDR4 window" severity failure;
+                a := unsigned(araddr(31 downto 0));
                 assert to_integer(a(11 downto 0)) + 64 * (to_integer(unsigned(arlen)) + 1) <= 4096
                     report "burst across a 4 KB boundary" severity failure;
                 q_addr(tail) := a;

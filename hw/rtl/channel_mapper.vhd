@@ -51,6 +51,9 @@ architecture rtl of channel_mapper is
     attribute ram_style of table : signal is "distributed";
     attribute max_fanout : integer;
     attribute max_fanout of we_r, waddr_r, wdata_r : signal is 64;
+    -- Synthesis would merge these copies, identical in every channel, back into one driving all eight
+    attribute dont_touch : string;
+    attribute dont_touch of playing_r, symbols_r, valid_r, index_r, position_r, slot : signal is "true";
 begin
 
     process (clk)
