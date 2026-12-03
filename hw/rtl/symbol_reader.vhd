@@ -1,8 +1,13 @@
--- Symbol reader, in the clock domain of the PL DDR4: streams regions of the DDR4 (ADDRESS a multiple of 4096 bytes,
--- LENGTH a multiple of 64 bytes), each once or in a loop. A run starts with the queued region; a region queued while
--- it plays follows it without a gap, at the end of its current iteration if it loops. TLAST marks the last word of
--- a region played once that nothing follows. Bursts of 64 words of 64 bytes, at most MAX_BURSTS in flight. Between
--- runs it holds the stream (register slice, width converter, FIFO) in reset. Register map in README.md.
+-- Symbol reader, in the clock domain of the PL DDR4: streams regions of LENGTH bytes (a multiple of 64), each once or
+-- in a loop. A region is read from the DDR4 (from ADDRESS, a multiple of 4096 bytes) or drawn from KEY by the symbol
+-- generator; in a loop, a drawn region goes on with new symbols, and LENGTH only sets where another region can follow.
+-- A run starts with the queued region; a region queued while it plays follows it without a gap, at the end of its
+-- current iteration if it loops. TLAST marks the last word of a region played once that nothing follows.
+--
+-- Bursts of 64 words of 64 bytes, at most MAX_BURSTS in flight, asked of the DDR4 or of the generator, which answers
+-- in the same way. Before a drawn region, and after it, the reader waits for the last burst of the region before
+-- (handover): the FIFO of the stream plays on meanwhile. Between runs it holds the stream (register slice, width
+-- converter, FIFO) in reset. Register map in README.md.
 -- The DDR4 sits at DDR_WINDOW * 4 GB in the address map, as for the PS; ADDRESS is an offset in it.
 
 library ieee;
@@ -70,6 +75,7 @@ architecture rtl of symbol_reader is
     attribute X_INTERFACE_PARAMETER of stream_aresetn : signal is "POLARITY ACTIVE_LOW";
 
     constant ID         : std_logic_vector(31 downto 0) := x"53594D52";  -- "SYMR"
+    constant VERSION    : std_logic_vector(31 downto 0) := x"00000002";  -- the first one, without generator, reads 0
     constant MAX_BURSTS : integer := 4;
     constant BURST      : integer := 64;   -- words of 64 bytes: 4096 bytes, never across a 4 KB boundary
     constant SETTLE     : integer := 31;   -- clocks the stream stays in reset between two runs
@@ -89,16 +95,26 @@ architecture rtl of symbol_reader is
     signal address      : unsigned(31 downto 0) := (others => '0');
     signal length       : unsigned(31 downto 0) := (others => '0');
     signal repeat       : std_logic := '0';
+    signal drawn        : std_logic := '0';
+    signal key          : std_logic_vector(127 downto 0) := (others => '0');
     signal queue        : std_logic := '0';
+    signal table_next   : unsigned(13 downto 0) := (others => '0');
+    signal table_we     : std_logic := '0';
+    signal table_addr   : unsigned(13 downto 0) := (others => '0');
+    signal table_data   : std_logic_vector(31 downto 0) := (others => '0');
 
-    -- Queued region and region being read, in words of 64 bytes
+    -- Queued region and region being played, in words of 64 bytes
     signal pending      : std_logic := '0';
     signal pend_address : unsigned(31 downto 0) := (others => '0');
     signal pend_words   : unsigned(25 downto 0) := (others => '0');
     signal pend_repeat  : std_logic := '0';
+    signal pend_drawn   : std_logic := '0';
+    signal pend_key     : std_logic_vector(127 downto 0) := (others => '0');
     signal cur_address  : unsigned(31 downto 0) := (others => '0');
     signal cur_words    : unsigned(25 downto 0) := (others => '0');
     signal cur_repeat   : std_logic := '0';
+    signal cur_drawn    : std_logic := '0';
+    signal cur_key      : std_logic_vector(127 downto 0) := (others => '0');
     signal pointer      : unsigned(31 downto 0) := (others => '0');
     signal remaining    : unsigned(25 downto 0) := (others => '0');
     signal issuing      : std_logic := '0';
@@ -117,12 +133,29 @@ architecture rtl of symbol_reader is
     signal done         : std_logic := '0';
     signal failed       : std_logic := '0';
     signal streaming    : std_logic;
+
+    -- Source of the words, the DDR4 or the generator: it only changes while no burst is in flight
+    signal handover     : std_logic := '0';   -- the region being played waits for the one before to be out
+    signal from_key     : std_logic := '0';   -- the source is the generator
+    signal start        : std_logic := '0';
+    signal ar_ready     : std_logic;
+    signal gen_arvalid  : std_logic;
+    signal gen_arready  : std_logic;
+    signal gen_rdata    : std_logic_vector(511 downto 0);
+    signal gen_rlast    : std_logic;
+    signal gen_rvalid   : std_logic;
+    signal gen_rready   : std_logic;
+    signal r_valid      : std_logic;
+    signal r_last       : std_logic;
+    signal r_ready      : std_logic;
     signal r_hs         : std_logic;
+
+    attribute max_fanout : integer;
+    attribute max_fanout of from_key : signal is 128;
 begin
 
     rst       <= not aresetn;
     streaming <= '1' when state = RUNNING else '0';
-    r_hs      <= m_axi_rvalid and (m_axis_tready or not streaming);
 
     m_axi_araddr   <= std_logic_vector(to_unsigned(DDR_WINDOW, 8)) & std_logic_vector(araddr);
     m_axi_arlen    <= std_logic_vector(arlen);
@@ -130,13 +163,40 @@ begin
     m_axi_arburst  <= "01";
     m_axi_arcache  <= "0011";
     m_axi_arprot   <= "000";
-    m_axi_arvalid  <= arvalid;
-    m_axi_rready   <= m_axis_tready or not streaming;
 
-    m_axis_tdata   <= m_axi_rdata;
-    m_axis_tvalid  <= m_axi_rvalid and streaming;
-    m_axis_tlast   <= m_axi_rlast and final_flags(to_integer(flag_rd));
+    -- Bursts asked of the source, and its answer passed on to the stream, or dropped once the run is stopped
+    m_axi_arvalid  <= arvalid and not from_key;
+    gen_arvalid    <= arvalid and from_key;
+    ar_ready       <= gen_arready when from_key = '1' else m_axi_arready;
+    r_valid        <= gen_rvalid when from_key = '1' else m_axi_rvalid;
+    r_last         <= gen_rlast when from_key = '1' else m_axi_rlast;
+    r_ready        <= m_axis_tready or not streaming;
+    r_hs           <= r_valid and r_ready;
+    m_axi_rready   <= r_ready and not from_key;
+    gen_rready     <= r_ready and from_key;
+
+    m_axis_tdata   <= gen_rdata when from_key = '1' else m_axi_rdata;
+    m_axis_tvalid  <= r_valid and streaming;
+    m_axis_tlast   <= r_last and final_flags(to_integer(flag_rd));
     stream_aresetn <= streaming;
+
+    generator : entity work.symbol_generator
+        port map (
+            clk         => aclk,
+            rst         => rst,
+            table_we    => table_we,
+            table_addr  => table_addr,
+            table_data  => table_data,
+            start       => start,
+            key         => cur_key,
+            burst_valid => gen_arvalid,
+            burst_ready => gen_arready,
+            burst_len   => arlen,
+            m_tdata     => gen_rdata,
+            m_tlast     => gen_rlast,
+            m_tvalid    => gen_rvalid,
+            m_tready    => gen_rready
+        );
 
     bus_slave : entity work.axil_slave
         generic map (ADDR_WIDTH => 6)
@@ -169,7 +229,8 @@ begin
     process (aclk)
     begin
         if rising_edge(aclk) then
-            queue <= '0';
+            queue    <= '0';
+            table_we <= '0';
             if rst = '1' then
                 run <= '0';
             elsif wr_en = '1' then
@@ -178,14 +239,24 @@ begin
                     when "0011" => address <= unsigned(wr_data);
                     when "0100" => length  <= unsigned(wr_data);
                     when "0101" => repeat  <= wr_data(0);
+                                   drawn   <= wr_data(1);
                     when "0110" => queue   <= '1';
+                    when "1001" => key(127 downto 96) <= wr_data;
+                    when "1010" => key(95 downto 64)  <= wr_data;
+                    when "1011" => key(63 downto 32)  <= wr_data;
+                    when "1100" => key(31 downto 0)   <= wr_data;
+                    when "1101" => table_next <= unsigned(wr_data(15 downto 2));
+                    when "1110" => table_we   <= '1';
+                                   table_addr <= table_next;
+                                   table_data <= wr_data;
+                                   table_next <= table_next + 1;
                     when others => null;
                 end case;
             end if;
         end if;
     end process;
 
-    process (rd_addr, run, state, done, failed, pending, address, length, repeat, switch_word)
+    process (rd_addr, run, state, done, failed, pending, address, length, repeat, drawn, switch_word)
     begin
         rd_data <= (others => '0');
         case rd_addr(5 downto 2) is
@@ -198,9 +269,10 @@ begin
                 rd_data(3 downto 1) <= pending & failed & done;
             when "0011" => rd_data <= std_logic_vector(address);
             when "0100" => rd_data <= std_logic_vector(length);
-            when "0101" => rd_data(0) <= repeat;
+            when "0101" => rd_data(1 downto 0) <= drawn & repeat;
             when "0111" => rd_data <= std_logic_vector(switch_word(25 downto 0)) & "000000";
             when "1000" => rd_data(21 downto 0) <= std_logic_vector(switch_word(47 downto 26));
+            when "1111" => rd_data <= VERSION;
             when others => null;
         end case;
     end process;
@@ -223,21 +295,25 @@ begin
                 flag_rd     <= (others => '0');
                 done        <= '0';
                 failed      <= '0';
+                handover    <= '0';
+                from_key    <= '0';
+                start       <= '0';
             else
+                start  <= '0';
                 opened := 0;
                 closed := 0;
-                if arvalid = '1' and m_axi_arready = '1' then
+                if arvalid = '1' and ar_ready = '1' then
                     arvalid <= '0';
                     opened  := 1;
                 end if;
-                if r_hs = '1' and m_axi_rlast = '1' then
+                if r_hs = '1' and r_last = '1' then
                     closed  := 1;
                     flag_rd <= flag_rd + 1;
                     if streaming = '1' and final_flags(to_integer(flag_rd)) = '1' then
                         done <= '1';
                     end if;
                 end if;
-                if r_hs = '1' and streaming = '1' and m_axi_rresp(1) = '1' then
+                if r_hs = '1' and streaming = '1' and from_key = '0' and m_axi_rresp(1) = '1' then
                     failed <= '1';
                 end if;
                 outstanding <= outstanding + opened - closed;
@@ -251,6 +327,9 @@ begin
                             cur_address <= pend_address;
                             cur_words   <= pend_words;
                             cur_repeat  <= pend_repeat;
+                            cur_drawn   <= pend_drawn;
+                            cur_key     <= pend_key;
+                            handover    <= '1';
                             pointer     <= pend_address;
                             remaining   <= pend_words;
                             pending     <= '0';
@@ -263,9 +342,16 @@ begin
 
                     when RUNNING =>
                         if run = '0' then
-                            state   <= DRAINING;
-                            issuing <= '0';
-                            pending <= '0';
+                            state    <= DRAINING;
+                            issuing  <= '0';
+                            pending  <= '0';
+                            handover <= '0';
+                        elsif handover = '1' then
+                            if arvalid = '0' and outstanding = 0 then
+                                from_key <= cur_drawn;
+                                start    <= cur_drawn;
+                                handover <= '0';
+                            end if;
                         elsif issuing = '1' and arvalid = '0' and outstanding < MAX_BURSTS then
                             if remaining > BURST then
                                 words := to_unsigned(BURST, 26);
@@ -282,6 +368,9 @@ begin
                                     cur_address <= pend_address;
                                     cur_words   <= pend_words;
                                     cur_repeat  <= pend_repeat;
+                                    cur_drawn   <= pend_drawn;
+                                    cur_key     <= pend_key;
+                                    handover    <= cur_drawn or pend_drawn;
                                     pointer     <= pend_address;
                                     remaining   <= pend_words;
                                     pending     <= '0';
@@ -312,6 +401,8 @@ begin
                     pend_address <= address;
                     pend_words   <= length(31 downto 6);
                     pend_repeat  <= repeat;
+                    pend_drawn   <= drawn;
+                    pend_key     <= key;
                     pending      <= '1';
                 end if;
             end if;

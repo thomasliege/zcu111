@@ -3,8 +3,9 @@ import pytest
 
 from symbol_dac.dac import (
     BUSY, DONE, P_CHANNEL, P_CTRL, P_ENABLE, P_PERIOD, P_STATUS, P_TABLE, P_TABLE_STRIDE, PAD_SYMBOL, PENDING,
-    PLAYER_ID, R_ADDRESS, R_CTRL, R_LENGTH, R_MODE, R_QUEUE, R_STATUS, R_SWITCH_HI, R_SWITCH_LO, READER_ID, WORD_BYTES,
-    Channel, Region, SymbolDac, stream_bytes,
+    PLAYER_ID, R_ADDRESS, R_CTRL, R_KEY, R_LENGTH, R_MODE, R_QUEUE, R_STATUS, R_SWITCH_HI, R_SWITCH_LO,
+    R_TABLE_ADDRESS, R_TABLE_DATA, R_VERSION, READER_ID, TABLE_SIZE, WORD_BYTES, Channel, Region, SymbolDac,
+    drawn_symbols, stream_bytes,
 )
 
 
@@ -147,3 +148,60 @@ def test_switch_after_the_end():
     dac.player.values[P_STATUS] = DONE
     with pytest.raises(RuntimeError):
         dac.switch(Region(0, 64, False))
+
+
+KEY = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+
+
+def test_write_table():
+    dac = make_dac()
+    table = np.arange(TABLE_SIZE) % 251
+    dac.write_table(table)
+    assert dac.reader.writes[0] == (R_TABLE_ADDRESS, 0)
+    assert dac.reader.writes[1] == (R_TABLE_DATA, 0x03020100)   # the first symbol in the lowest byte
+    data = [value for offset, value in dac.reader.writes if offset == R_TABLE_DATA]
+    assert np.array_equal(np.array(data, dtype="<u4").view(np.uint8), table)
+
+
+def test_write_table_invalid():
+    dac = make_dac()
+    with pytest.raises(ValueError):
+        dac.write_table(np.zeros(100, dtype=np.uint8))
+    with pytest.raises(ValueError):
+        dac.write_table(np.full(TABLE_SIZE, PAD_SYMBOL))
+    dac.reader.values.update({R_STATUS: BUSY, R_MODE: 3})
+    with pytest.raises(RuntimeError):
+        dac.write_table(np.zeros(TABLE_SIZE, dtype=np.uint8))
+    dac.reader.values[R_MODE] = 1   # a stream of the DDR4 plays: the table is free
+    dac.write_table(np.zeros(TABLE_SIZE, dtype=np.uint8))
+
+
+def test_switch_to_a_key_and_back():
+    dac = make_dac()
+    dac.reader.values.update({R_VERSION: 2, R_STATUS: BUSY})
+    dac.switch(dac.draw(KEY, length=4096))
+    reader = dac.reader.values
+    assert [reader[R_KEY + 4 * i] for i in range(4)] == [0x2b7e1516, 0x28aed2a6, 0xabf71588, 0x09cf4f3c]
+    assert reader[R_LENGTH] == 4096 and reader[R_MODE] == 3
+    assert dac.reader.writes[-1] == (R_QUEUE, 1)
+    dac.switch(Region(0, 640, True))
+    assert reader[R_MODE] == 1
+
+
+def test_draw_invalid():
+    dac = make_dac()
+    with pytest.raises(RuntimeError):   # first bitstream, without generator
+        dac.draw(KEY)
+    dac.reader.values[R_VERSION] = 2
+    for key, length in ((KEY[:8], 1024), (KEY, 512), (KEY, 1025), (KEY, 1 << 32)):
+        with pytest.raises(ValueError):
+            dac.draw(key, length)
+
+
+def test_drawn_symbols():
+    pytest.importorskip("cryptography")
+    table = np.arange(TABLE_SIZE) // 256    # the symbol is the high byte of the number, the second of the two
+    # AES-128 of the number 0 with this key (RFC 4493): 7df76b0c 1ab899b3 3e42f047 b91b546f
+    assert drawn_symbols(KEY, table, 8).tobytes().hex() == "f70cb8b342471b6f"
+    symbols = drawn_symbols(KEY, table, 5000)
+    assert np.array_equal(drawn_symbols(KEY, table, 1000, start=2999), symbols[2999:3999])

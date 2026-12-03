@@ -1,6 +1,6 @@
 """
-Driver of the symbol player: what each channel plays for each symbol, symbol streams in the PL DDR4, start, switch
-from one stream to the next without a gap, and stop.
+Driver of the symbol player: what each channel plays for each symbol, symbol streams in the PL DDR4 or drawn from a
+key by the FPGA, start, switch from one stream to the next without a gap, and stop.
 
 A stream is a sequence of 8-bit symbols, one per slot of `period` DAC samples. Each channel maps a symbol to a DAC
 level through its table, holds that level over the first `width` samples of the slot and its idle level over the
@@ -8,7 +8,7 @@ rest, delayed by `delay` samples. Symbols 0 to 254 are free; 255 pads a stream t
 idle level on every channel.
 """
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import gcd
 
 import numpy as np
@@ -23,6 +23,8 @@ WORD_BYTES = 64             # a stream is a whole number of DDR4 words
 ALIGN = 4096                # a stream starts on a 4 KB boundary
 DDR_BASE = 0x5_0000_0000    # PL DDR4 seen from the PS (block design)
 DDR_BYTES = 4 << 30
+TABLE_SIZE = 65536          # numbers that the generator draws, each with its symbol
+MIN_DRAWN = 1024            # symbols in the shortest drawn stream
 
 PLAYER_ID = 0x53594D50
 READER_ID = 0x53594D52
@@ -36,6 +38,8 @@ PLAYING, DONE, UNDERFLOW = 1, 2, 4
 # Reader registers
 R_ID, R_CTRL, R_STATUS, R_ADDRESS, R_LENGTH, R_MODE, R_QUEUE, R_SWITCH_LO, R_SWITCH_HI = (
     0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20)
+R_KEY, R_TABLE_ADDRESS, R_TABLE_DATA, R_VERSION = 0x24, 0x34, 0x38, 0x3C
+LOOP, DRAWN = 1, 2
 BUSY, READ_ERROR, PENDING = 1, 4, 8
 
 
@@ -59,10 +63,14 @@ class Channel:
 
 @dataclass
 class Region:
-    """A stream written in the DDR4: its offset and length in bytes, and whether it plays in a loop."""
+    """
+    A stream written in the DDR4: its offset and length in bytes, and whether it plays in a loop. With a key, the FPGA
+    draws its symbols instead, and the address is not used.
+    """
     address: int
     length: int
     loop: bool
+    key: bytes | None = field(default=None, repr=False)
 
 
 def stream_bytes(symbols, loop: bool) -> np.ndarray:
@@ -82,6 +90,27 @@ def stream_bytes(symbols, loop: bool) -> np.ndarray:
     if loop:
         return np.tile(symbols, WORD_BYTES // gcd(symbols.size, WORD_BYTES))
     return symbols
+
+
+def drawn_symbols(key: bytes, table, count: int, start: int = 0) -> np.ndarray:
+    """
+    The symbols that the FPGA draws from a key, calculated on a PC (needs the cryptography package).
+
+    Args:
+        key (bytes): the key given to draw(), 16 bytes.
+        table: the table given to write_table().
+        count (int): number of symbols.
+        start (int): first symbol, counted from the start of the drawn stream.
+
+    Returns:
+        np.ndarray: symbols start to start + count - 1, uint8.
+    """
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    block, skipped = divmod(start, 8)   # 8 symbols per block of AES, 2 bytes each
+    cipher = Cipher(algorithms.AES(key), modes.CTR(block.to_bytes(16, "big"))).encryptor()
+    numbers = np.frombuffer(cipher.update(bytes(2 * (skipped + count))), dtype="<u2")
+    return np.asarray(table, dtype=np.uint8)[numbers[skipped:]]
 
 
 def _check_channels(channels: dict, period: int) -> None:
@@ -197,6 +226,54 @@ class SymbolDac:
             words[(address + body) // 4:(address + length) // 4] = last.view(np.uint32)
         return Region(address, length, loop)
 
+    def write_table(self, table) -> None:
+        """
+        Set the symbols that the FPGA draws. It draws numbers from 0 to 65535, all as likely, and the table gives the
+        symbol of each: the probability of a symbol is its share of the table.
+
+        Args:
+            table: the symbol of each of the TABLE_SIZE numbers, in 0 to 254.
+
+        Raises:
+            ValueError: if the table has another size or a symbol is out of range.
+            RuntimeError: if a drawn stream plays.
+        """
+        table = stream_bytes(table, loop=False)
+        if table.size != TABLE_SIZE:
+            raise ValueError(f"The table must have {TABLE_SIZE} symbols, not {table.size}.")
+        if self.reader.read(R_STATUS) & BUSY and self.reader.read(R_MODE) & DRAWN:
+            raise RuntimeError("The table cannot change while a drawn stream plays.")
+        self.reader.write(R_TABLE_ADDRESS, 0)
+        for symbols in table.view("<u4"):
+            self.reader.write(R_TABLE_DATA, int(symbols))
+
+    def draw(self, key: bytes, length: int = MIN_DRAWN, loop: bool = True) -> Region:
+        """
+        A stream that the FPGA draws from a key with the table of write_table(). The same key always gives the same
+        symbols, from the first one: take a new random key for each stream.
+
+        Args:
+            key (bytes): 16 bytes.
+            length (int): number of symbols, a multiple of WORD_BYTES, at least MIN_DRAWN.
+            loop (bool): go on with new symbols after length, without end; another stream can then follow at each
+                multiple of length.
+
+        Returns:
+            Region: the stream, for play() and switch().
+
+        Raises:
+            ValueError: if the key or the length is not valid.
+            RuntimeError: if the bitstream has no generator.
+        """
+        if self.reader.read(R_VERSION) < 2:
+            raise RuntimeError("This bitstream cannot draw symbols from a key.")
+        if len(key) != 16:
+            raise ValueError(f"The key must have 16 bytes, not {len(key)}.")
+        if length % WORD_BYTES or not MIN_DRAWN <= length < 1 << 32:
+            raise ValueError(f"The length must be a multiple of {WORD_BYTES}, from {MIN_DRAWN} to 2^32 - {WORD_BYTES}, "
+                             f"not {length}.")
+        return Region(0, length, loop, bytes(key))
+
     def play(self, region: Region) -> None:
         """Play a stream from its start: the reader fills its FIFO, then the player starts at slot 0."""
         self.stop()
@@ -273,5 +350,8 @@ class SymbolDac:
     def _queue(self, region: Region) -> None:
         self.reader.write(R_ADDRESS, region.address)
         self.reader.write(R_LENGTH, region.length)
-        self.reader.write(R_MODE, int(region.loop))
+        if region.key is not None:
+            for i in range(4):
+                self.reader.write(R_KEY + 4 * i, int.from_bytes(region.key[4 * i:4 * i + 4], "big"))
+        self.reader.write(R_MODE, LOOP * region.loop | DRAWN * (region.key is not None))
         self.reader.write(R_QUEUE, 1)

@@ -1,7 +1,7 @@
 # Block design symbol_dac. The PS writes the symbols into the PL DDR4 (HPM1_FPD) and the registers (HPM0_LPD); the
-# reader streams the symbols out of the DDR4, through a width converter and a clock-crossing FIFO, to the player,
-# which drives the 8 DACs of tiles 228 and 229 at 6 GS/s. Register slices at both ends of the stream keep its
-# handshakes from running through two blocks in one clock. Sourced by create_project.tcl.
+# reader streams the symbols out of the DDR4, or draws them from a key, through a width converter and a clock-crossing
+# FIFO, to the player, which drives the 8 DACs of tiles 228 and 229 at 6 GS/s. Register slices at both ends of the
+# stream keep its handshakes from running through two blocks in one clock. Sourced by create_project.tcl.
 
 create_bd_design symbol_dac
 

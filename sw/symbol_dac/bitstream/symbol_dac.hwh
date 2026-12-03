@@ -1,25 +1,25 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
-<EDKSYSTEM EDWVERSION="1.2" TIMESTAMP="Mon Nov 23 21:43:48 2026" VIVADOVERSION="2022.2">
+<EDKSYSTEM EDWVERSION="1.2" TIMESTAMP="Thu Dec  3 10:21:15 2026" VIVADOVERSION="2022.2">
 
   <SYSTEMINFO ARCH="zynquplusRFSOC" BOARD="xilinx.com:zcu111:part0:1.4" DEVICE="xczu28dr" NAME="symbol_dac" PACKAGE="ffvg1517" SPEEDGRADE="-2"/>
 
   <EXTERNALPORTS>
-    <PORT DIR="I" NAME="dac0_clk_0_clk_n" SIGIS="undef" SIGNAME="rfdc_dac0_clk_n">
+    <PORT CLKFREQUENCY="100000000" DIR="I" NAME="dac0_clk_0_clk_n" SIGIS="clk" SIGNAME="rfdc_dac0_clk_n">
       <CONNECTIONS>
         <CONNECTION INSTANCE="rfdc" PORT="dac0_clk_n"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="I" NAME="dac0_clk_0_clk_p" SIGIS="undef" SIGNAME="rfdc_dac0_clk_p">
+    <PORT CLKFREQUENCY="100000000" DIR="I" NAME="dac0_clk_0_clk_p" SIGIS="clk" SIGNAME="rfdc_dac0_clk_p">
       <CONNECTIONS>
         <CONNECTION INSTANCE="rfdc" PORT="dac0_clk_p"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="I" NAME="dac1_clk_0_clk_n" SIGIS="undef" SIGNAME="rfdc_dac1_clk_n">
+    <PORT CLKFREQUENCY="100000000" DIR="I" NAME="dac1_clk_0_clk_n" SIGIS="clk" SIGNAME="rfdc_dac1_clk_n">
       <CONNECTIONS>
         <CONNECTION INSTANCE="rfdc" PORT="dac1_clk_n"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="I" NAME="dac1_clk_0_clk_p" SIGIS="undef" SIGNAME="rfdc_dac1_clk_p">
+    <PORT CLKFREQUENCY="100000000" DIR="I" NAME="dac1_clk_0_clk_p" SIGIS="clk" SIGNAME="rfdc_dac1_clk_p">
       <CONNECTIONS>
         <CONNECTION INSTANCE="rfdc" PORT="dac1_clk_p"/>
       </CONNECTIONS>
@@ -134,12 +134,12 @@
         <CONNECTION INSTANCE="ddr4" PORT="c0_ddr4_bg"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="O" NAME="C0_DDR4_0_ck_c" SIGIS="undef" SIGNAME="ddr4_c0_ddr4_ck_c">
+    <PORT CLKFREQUENCY="100000000" DIR="O" NAME="C0_DDR4_0_ck_c" SIGIS="clk" SIGNAME="ddr4_c0_ddr4_ck_c">
       <CONNECTIONS>
         <CONNECTION INSTANCE="ddr4" PORT="c0_ddr4_ck_c"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="O" NAME="C0_DDR4_0_ck_t" SIGIS="undef" SIGNAME="ddr4_c0_ddr4_ck_t">
+    <PORT CLKFREQUENCY="100000000" DIR="O" NAME="C0_DDR4_0_ck_t" SIGIS="clk" SIGNAME="ddr4_c0_ddr4_ck_t">
       <CONNECTIONS>
         <CONNECTION INSTANCE="ddr4" PORT="c0_ddr4_ck_t"/>
       </CONNECTIONS>
@@ -184,12 +184,12 @@
         <CONNECTION INSTANCE="ddr4" PORT="c0_ddr4_reset_n"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="I" NAME="sys_clk_ddr4_clk_n" SIGIS="undef" SIGNAME="ddr4_c0_sys_clk_n">
+    <PORT CLKFREQUENCY="100000000" DIR="I" NAME="sys_clk_ddr4_clk_n" SIGIS="clk" SIGNAME="ddr4_c0_sys_clk_n">
       <CONNECTIONS>
         <CONNECTION INSTANCE="ddr4" PORT="c0_sys_clk_n"/>
       </CONNECTIONS>
     </PORT>
-    <PORT DIR="I" NAME="sys_clk_ddr4_clk_p" SIGIS="undef" SIGNAME="ddr4_c0_sys_clk_p">
+    <PORT CLKFREQUENCY="100000000" DIR="I" NAME="sys_clk_ddr4_clk_p" SIGIS="clk" SIGNAME="ddr4_c0_sys_clk_p">
       <CONNECTIONS>
         <CONNECTION INSTANCE="ddr4" PORT="c0_sys_clk_p"/>
       </CONNECTIONS>
@@ -904,11 +904,11 @@
           <CONNECTIONS>
             <CONNECTION INSTANCE="rst_dac" PORT="slowest_sync_clk"/>
             <CONNECTION INSTANCE="ctrl_interconnect" PORT="aclk1"/>
+            <CONNECTION INSTANCE="player" PORT="aclk"/>
             <CONNECTION INSTANCE="player_slice" PORT="aclk"/>
             <CONNECTION INSTANCE="stream_fifo" PORT="m_axis_aclk"/>
             <CONNECTION INSTANCE="rfdc" PORT="s0_axis_aclk"/>
             <CONNECTION INSTANCE="rfdc" PORT="s1_axis_aclk"/>
-            <CONNECTION INSTANCE="player" PORT="aclk"/>
           </CONNECTIONS>
         </PORT>
         <PORT DIR="O" NAME="locked" SIGIS="undef" SIGNAME="clk_dac_locked">
@@ -1462,16 +1462,6 @@
             <CONNECTION INSTANCE="ps" PORT="pl_clk0"/>
           </CONNECTIONS>
         </PORT>
-        <PORT CLKFREQUENCY="375000000" DIR="I" NAME="aclk1" SIGIS="clk" SIGNAME="clk_dac_clk_out1">
-          <CONNECTIONS>
-            <CONNECTION INSTANCE="clk_dac" PORT="clk_out1"/>
-          </CONNECTIONS>
-        </PORT>
-        <PORT CLKFREQUENCY="333250000" DIR="I" NAME="aclk2" SIGIS="clk" SIGNAME="ddr4_c0_ddr4_ui_clk">
-          <CONNECTIONS>
-            <CONNECTION INSTANCE="ddr4" PORT="c0_ddr4_ui_clk"/>
-          </CONNECTIONS>
-        </PORT>
         <PORT DIR="I" NAME="aresetn" POLARITY="ACTIVE_LOW" SIGIS="rst" SIGNAME="rst_ps_interconnect_aresetn">
           <CONNECTIONS>
             <CONNECTION INSTANCE="rst_ps" PORT="interconnect_aresetn"/>
@@ -1757,6 +1747,16 @@
         <PORT DIR="O" NAME="M00_AXI_rready" SIGIS="undef" SIGNAME="ctrl_interconnect_M00_AXI_rready">
           <CONNECTIONS>
             <CONNECTION INSTANCE="rfdc" PORT="s_axi_rready"/>
+          </CONNECTIONS>
+        </PORT>
+        <PORT CLKFREQUENCY="375000000" DIR="I" NAME="aclk1" SIGIS="clk" SIGNAME="clk_dac_clk_out1">
+          <CONNECTIONS>
+            <CONNECTION INSTANCE="clk_dac" PORT="clk_out1"/>
+          </CONNECTIONS>
+        </PORT>
+        <PORT CLKFREQUENCY="333250000" DIR="I" NAME="aclk2" SIGIS="clk" SIGNAME="ddr4_c0_ddr4_ui_clk">
+          <CONNECTIONS>
+            <CONNECTION INSTANCE="ddr4" PORT="c0_ddr4_ui_clk"/>
           </CONNECTIONS>
         </PORT>
         <PORT DIR="O" LEFT="8" NAME="M01_AXI_awaddr" RIGHT="0" SIGIS="undef" SIGNAME="clock_ctrl_s_axi_awaddr">
@@ -2686,10 +2686,10 @@
             <CONNECTION INSTANCE="ctrl_interconnect" PORT="aclk2"/>
             <CONNECTION INSTANCE="mem_interconnect" PORT="aclk"/>
             <CONNECTION INSTANCE="ps" PORT="maxihpm1_fpd_aclk"/>
+            <CONNECTION INSTANCE="reader" PORT="aclk"/>
             <CONNECTION INSTANCE="reader_slice" PORT="aclk"/>
             <CONNECTION INSTANCE="stream_width" PORT="aclk"/>
             <CONNECTION INSTANCE="stream_fifo" PORT="s_axis_aclk"/>
-            <CONNECTION INSTANCE="reader" PORT="aclk"/>
           </CONNECTIONS>
         </PORT>
         <PORT DIR="O" NAME="c0_ddr4_ui_clk_sync_rst" POLARITY="ACTIVE_HIGH" SIGIS="rst" SIGNAME="ddr4_c0_ddr4_ui_clk_sync_rst">
@@ -9380,9 +9380,9 @@
         <PORT DIR="O" LEFT="0" NAME="interconnect_aresetn" POLARITY="ACTIVE_LOW" RIGHT="0" SIGIS="rst"/>
         <PORT DIR="O" LEFT="0" NAME="peripheral_aresetn" POLARITY="ACTIVE_LOW" RIGHT="0" SIGIS="rst" SIGNAME="rst_dac_peripheral_aresetn">
           <CONNECTIONS>
+            <CONNECTION INSTANCE="player" PORT="aresetn"/>
             <CONNECTION INSTANCE="rfdc" PORT="s0_axis_aresetn"/>
             <CONNECTION INSTANCE="rfdc" PORT="s1_axis_aresetn"/>
-            <CONNECTION INSTANCE="player" PORT="aresetn"/>
           </CONNECTIONS>
         </PORT>
       </PORTS>

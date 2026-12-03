@@ -9,6 +9,9 @@ description = "ZCU111 overlay that plays symbol streams from the PL DDR4 on the 
 requires-python = ">=3.10"
 dependencies = ["numpy"]
 
+[project.optional-dependencies]
+pc = ["cryptography"]   # drawn_symbols()
+
 [tool.setuptools]
 packages = ["symbol_dac"]
 

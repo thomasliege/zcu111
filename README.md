@@ -1,16 +1,17 @@
 # zcu111 — symbol streams on the RF DACs
 
-A ZCU111 overlay that plays long, non-repeating waveforms on the 8 RF DACs (6 GS/s). Instead of DAC samples, the
-PL DDR4 holds one 8-bit **symbol per slot**; the FPGA turns each symbol into a pulse on every channel. At 1 GHz
-slots this is 1 GB/s, so the 4 GB of the DDR4 hold about 4 s of symbols. A stream plays once or in a loop, and the
-next one can follow it without a gap, keeping the timing of the slots.
+A ZCU111 overlay that plays long, non-repeating waveforms on the 8 RF DACs (6 GS/s). Instead of DAC samples, it plays
+one 8-bit **symbol per slot**, which the FPGA turns into a pulse on every channel. The symbols are read from the PL
+DDR4 (at 1 GHz slots this is 1 GB/s, so its 4 GB hold about 4 s), or **drawn from a key** by the FPGA itself, without
+preparation and without end. A stream plays once or in a loop, and the next one can follow it without a gap, keeping
+the timing of the slots.
 
 ## How a stream plays
 
 ```
  PS ──HPM1_FPD──► PL DDR4 (4 GB) ──► reader ─► slice ─► 64→8 bytes ─► FIFO ─► slice ─► player ──► 8 DACs
-     (writes the                    (DDR4 clock)                     (64 KB,          (375 MHz,   tiles 228, 229
-      symbols)                                                        clock            16 samples  6 GS/s
+     (writes the                    (DDR4 clock,                     (64 KB,          (375 MHz,   tiles 228, 229
+      symbols)                       with the generator)              clock            16 samples  6 GS/s
  PS ──HPM0_LPD──► registers of the player, reader, RF converter, clocks               crossing)    per clock)
 ```
 
@@ -28,6 +29,17 @@ if that plays once, or at the end of its current iteration if it loops, with no 
 timing. The reader gives the slot where the new stream started. This is how a synchronisation frame played in a loop
 hands over to the QKD frame without losing the alignment measured on it.
 
+**Symbols drawn from a key.** Instead of reading a stream from the DDR4, the reader can draw it from a 128-bit key.
+The generator encrypts the numbers 0, 1, 2, ... with AES-128 (counter mode); each result of 16 bytes gives 8 symbols,
+two bytes each. Two bytes are a random number from 0 to 65535, and a table gives the symbol of each number: the
+probability of a symbol is its share of the table. With the key and the table, a PC finds any symbol again:
+`drawn_symbols(key, table, count, start)`, which needs the `cryptography` package.
+
+Queued in a loop, a drawn stream never repeats: it goes on with new symbols until another one is queued, a second key
+for example, and the new one takes over at the end of the current block (`LENGTH` symbols). At each change of key the
+generator stops for about 0.15 µs, which the FIFO hides. It draws 2 symbols per ns in blocks of 1024, the shortest
+to use. The table is written before the stream plays, not during it.
+
 Limits: `period` from 4 to 65535 samples (1.5 GHz to 91.6 kHz slots); streams start on a 4 KB boundary of the
 DDR4. The FIFO holds 65 536 symbols, and the reader refills it far faster than the player empties it (up to 1.5 GB/s
 at a period of 4). If the player ever runs out of symbols, it stops and sets `underflow`.
@@ -38,12 +50,13 @@ at a period of 4). If the player ever runs out of symbols, it stops and sets `un
 |---|---|
 | `hw/rtl/` | VHDL of the two custom blocks, used as module references in the block design |
 | `hw/rtl/symbol_player.vhd` | player (DAC clock): registers, `slot_engine`, 8 × (`channel_mapper` → `sample_delay`) |
-| `hw/rtl/symbol_reader.vhd` | reader (DDR4 clock): AXI4 bursts from the DDR4 to an AXI-Stream, region after region |
+| `hw/rtl/symbol_reader.vhd` | reader (DDR4 clock): bursts from the DDR4 or the generator to an AXI-Stream, region after region |
+| `hw/rtl/symbol_generator.vhd`, `aes128.vhd` | generator inside the reader: cipher, table, buffer |
 | `hw/rtl/axil_slave.vhd`, `player_pkg.vhd` | AXI4-Lite register bus, shared constants and types |
 | `hw/bd/symbol_dac.tcl` | block design: PS, RF data converter, clocks, PL DDR4, interconnects, the two blocks |
 | `hw/constraints/` | `timing.xdc` (the three clock domains are asynchronous), `bitstream.xdc` (compression) |
 | `hw/scripts/` | `create_project.tcl`, `build.tcl` (bitstream into `sw/`), `simulate.tcl` |
-| `hw/sim/` | self-checking testbenches of the player and the reader |
+| `hw/sim/` | self-checking testbenches of the player, the generator, the reader and the whole chain; `symbol_model.vhd`, what the generator must draw |
 | `sw/symbol_dac/` | Python package for the board: `overlay.py` (bring-up), `dac.py` (driver), clock files, bitstream |
 | `sw/tests/` | tests of the driver, without the board |
 | `sw/examples/smoke_test.py` | first test on the board |
@@ -83,6 +96,23 @@ slot = dac.switch(frame)          # the QKD frame from the end of an iteration; 
 dac.wait(timeout=10)
 ```
 
+To play symbols drawn from a key after the synchronisation frame, instead of a frame written in the DDR4:
+
+```python
+import secrets
+import numpy as np
+from symbol_dac import drawn_symbols
+
+probabilities = [0.51, 0.19, 0.30]   # of symbols 0, 1 and 2
+table = np.searchsorted(np.cumsum(probabilities), (np.arange(65536) + 0.5) / 65536).astype(np.uint8)
+dac.write_table(table)               # about 16000 register writes
+key = secrets.token_bytes(16)
+dac.play(sync)
+slot = dac.switch(dac.draw(key))     # new symbols without end, until the next switch() or stop()
+
+sent = drawn_symbols(key, table, count=1_000_000)   # on a PC: the symbols of slots slot, slot + 1, ...
+```
+
 The driver tests run anywhere: `cd sw && python -m pytest`.
 
 ## Registers
@@ -111,9 +141,13 @@ Reader (`reader`, DDR4 clock).
 | 0x08 | STATUS | R | bit 0 busy, bit 1 done (last word of the stream read), bit 2 read error, bit 3 a region is queued |
 | 0x0C | ADDRESS | RW | offset of a region in the DDR4, a multiple of 4096 |
 | 0x10 | LENGTH | RW | bytes, a multiple of 64 |
-| 0x14 | MODE | RW | bit 0: the region loops |
-| 0x18 | QUEUE | W | queue the region of ADDRESS, LENGTH and MODE |
+| 0x14 | MODE | RW | bit 0: the region loops; bit 1: it is drawn from KEY instead of read from ADDRESS |
+| 0x18 | QUEUE | W | queue the region of ADDRESS, LENGTH, MODE and KEY |
 | 0x1C, 0x20 | SWITCH_LO, SWITCH_HI | R | slot, from the start of the run, where the last queued region started |
+| 0x24 to 0x30 | KEY0 to KEY3 | W | key of a drawn region, its first byte in the highest bits of KEY0 |
+| 0x34 | TABLE_ADDRESS | W | number whose symbol is written next, a multiple of 8 |
+| 0x38 | TABLE_DATA | W | symbols of the next 4 numbers, the first in the lowest byte; an even number of writes |
+| 0x3C | VERSION | R | 2, or 0 for the first bitstream, without generator |
 
 `clock_ctrl` (AXI GPIO): channel 1 bit 0 holds the reset of the 375 MHz clock (set at power-up, released by the
 overlay once the DAC tiles run); channel 2 bit 0 is its lock, bit 1 the calibration of the DDR4. The DDR4 is at
@@ -135,11 +169,18 @@ The design keeps every feedback loop to one adder or one small comparison betwee
 - register slices sit at both ends of the stream, so that no handshake runs through two blocks in one clock;
 - the samples get one more register on their way to the DAC tiles, at the edge of the die.
 
+The generator runs on the clock of the DDR4 (333 MHz, 3 ns). It is a pipeline without feedback: it only draws the
+blocks that have a place in its buffer, so nothing has to stop it.
+
 ## Status
 
-Both testbenches pass in the Vivado 2022.2 simulator, and the bitstream builds with timing met (97 ps of margin in
-the 375 MHz DAC domain). Not yet tested on a board: the next step is the smoke test with a scope. Still to
-measure: the speed of `write()`: it goes through the PS mapping of the DDR4, probably a few hundred MB/s.
+The bitstream in `sw/symbol_dac/bitstream` was built on 2026-12-03 **with the generator** and is **not tested on a board
+yet**: timing met, with 29 ps of margin in the 375 MHz DAC domain and 95 ps in the 333 MHz DDR4 domain. The reader with
+its generator takes about 3000 LUTs, 77 half block RAMs and 16 UltraRAMs. The four testbenches pass, and the one of the
+generator also passes on the circuit synthesised by Vivado.
+
+The version before, without the generator (commit 57f0257), was tested on a board with a scope on 2026-11-24. The
+driver works with both, but `draw()` refuses a bitstream without generator.
 
 ## Origin
 

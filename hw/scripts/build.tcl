@@ -9,6 +9,8 @@ set xpr [file join $root build $name $name.xpr]
 
 if {[file exists $xpr]} {
     open_project $xpr
+    add_files -quiet [glob [file join $root hw rtl *.vhd]]   ;# sources added since the project was created
+    update_compile_order -fileset sources_1
     open_bd_design [get_files $name.bd]
     update_module_reference [get_ips ${name}_player_0 ${name}_reader_0]
     save_bd_design
